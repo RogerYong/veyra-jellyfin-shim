@@ -1,0 +1,30 @@
+{
+  "jellyfin_url": "http://192.168.1.10:8096",
+  "auth": {
+    "mode": "api_key",
+    "api_key": "YOUR_JELLYFIN_API_KEY",
+    "user_id": "",
+    "username": "",
+    "password": ""
+  },
+  "device_name": "Veyra (ZenDesktop)",
+  "device_id": "veyra-shim-zendesktop",
+  "client_name": "Veyra",
+  "client_version": "2.2.2",
+  "veyra_exe": "F:\\code\\Veyra-NRVideo-cli-ipc\\out\\build\\x64-release-vs\\Release\\veyra_qml_ui.exe",
+  "veyra_args": [],
+  "ipc_pipe_name": "veyra-qml-ipc",
+  "prefer_smb_over_http": true,
+  "progress_interval_sec": 2.0,
+  "tray": true,
+  "path_mappings": [
+    {
+      "from": "/media/",
+      "to": "Z:\\"
+    },
+    {
+      "from": "/mnt/nas/video/",
+      "to": "\\\\192.168.1.10\\video\\"
+    }
+  ]
+}
