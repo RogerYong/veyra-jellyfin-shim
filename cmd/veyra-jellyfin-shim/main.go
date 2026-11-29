@@ -8,14 +8,15 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sync/atomic"
 	"syscall"
+	"time"
 
 	"fyne.io/systray"
 	"github.com/RogerYong/veyra-jellyfin-shim/internal/bridge"
 	"github.com/RogerYong/veyra-jellyfin-shim/internal/config"
 	"github.com/RogerYong/veyra-jellyfin-shim/internal/ipc"
 	"github.com/RogerYong/veyra-jellyfin-shim/internal/jellyfin"
+	"golang.org/x/sys/windows"
 )
 
 func setupLogging() {
@@ -42,6 +43,23 @@ func resolveConfigPath(flagPath string) string {
 		}
 	}
 	return "config.json"
+}
+
+func spawnDetachedSelf(cfgDir string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, os.Args[1:]...)
+	cmd.Dir = cfgDir
+	cmd.SysProcAttr = &windows.SysProcAttr{
+		CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	log.Printf("Spawned restarted shim PID=%d", cmd.Process.Pid)
+	return nil
 }
 
 func main() {
@@ -76,7 +94,6 @@ func main() {
 		return
 	}
 
-	var restartRequested atomic.Bool
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 
@@ -123,12 +140,24 @@ func main() {
 						mStatus.SetTitle("Reload failed: " + err.Error())
 					}
 				case <-mRestart.ClickedCh:
-					restartRequested.Store(true)
+					log.Printf("Tray requested Restart")
 					cancel()
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+					}
+					if err := spawnDetachedSelf(filepath.Dir(cfgPath)); err != nil {
+						log.Printf("Restart spawn failed: %v", err)
+					}
 					systray.Quit()
 					return
 				case <-mQuit.ClickedCh:
+					log.Printf("Tray requested Quit")
 					cancel()
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+					}
 					systray.Quit()
 					return
 				}
@@ -136,15 +165,9 @@ func main() {
 		}()
 	}, func() {
 		cancel()
-		<-done
-		if restartRequested.Load() {
-			if exe, err := os.Executable(); err == nil {
-				cmd := exec.Command(exe, os.Args[1:]...)
-				cmd.Dir = filepath.Dir(cfgPath)
-				if err := cmd.Start(); err != nil {
-					log.Printf("Restart spawn failed: %v", err)
-				}
-			}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
 		}
 	})
 }
