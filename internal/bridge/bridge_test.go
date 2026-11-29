@@ -153,3 +153,56 @@ func TestEOFAutoAdvance(t *testing.T) {
 		t.Fatalf("expected auto-advance to ep2, got idx=%d sess=%+v", b.queueIndex, b.session)
 	}
 }
+
+func TestPersistAndRestoreStateOnRestart(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	cfg := &config.ShimConfig{
+		JellyfinURL:         "http://192.168.1.10:8096",
+		PreferSMBOverHTTP:   true,
+		ProgressIntervalSec: 1.0,
+		PathMappings:        []config.PathMapping{{From: "/media/", To: `Z:\`}},
+		ConfigDir:           tmpDir,
+	}
+
+	b1 := New(cfg, &fakeJF{real: jellyfin.NewClient(cfg)}, &fakeVeyra{}, nil)
+	b1.handlePlay(ctx, playPayload{
+		PlayCommand: "PlayNow",
+		ItemIDs:     []string{"ep1", "ep2", "ep3"},
+		StartIndex:  1,
+	})
+
+	// Simulate restart: new Bridge instance reads queue_state.json and sees Veyra still playing ep2
+	jf2 := &fakeJF{real: jellyfin.NewClient(cfg)}
+	v2 := &fakeVeyra{
+		nextStatus: &ipc.StatusResponse{
+			OK:          true,
+			State:       "playing",
+			Path:        `Z:\tv\Show\ep2.mp4`,
+			PositionSec: 42.5,
+			DurationSec: 120,
+		},
+	}
+	b2 := New(cfg, jf2, v2, nil)
+	b2.restorePersistedState(ctx)
+	if len(b2.queue) != 3 || b2.queueIndex != 1 {
+		t.Fatalf("expected 3 queue items at index 1, got len=%d idx=%d", len(b2.queue), b2.queueIndex)
+	}
+	if b2.session == nil || b2.session.ItemID != "ep2" {
+		t.Fatalf("expected re-attached session for ep2, got %+v", b2.session)
+	}
+
+	b2.stepProgress(ctx)
+	if jf2.playingCalls != 1 || jf2.lastPlayingID != "ep2" {
+		t.Fatalf("expected ReportPlaying re-attach for ep2, got calls=%d id=%s", jf2.playingCalls, jf2.lastPlayingID)
+	}
+
+	// Explicit Stop clears persisted state
+	b2.StopPlayback(ctx)
+	b3 := New(cfg, &fakeJF{real: jellyfin.NewClient(cfg)}, &fakeVeyra{}, nil)
+	b3.restorePersistedState(ctx)
+	if len(b3.queue) != 0 || b3.session != nil {
+		t.Fatalf("expected cleared state after Stop, got len=%d sess=%+v", len(b3.queue), b3.session)
+	}
+}

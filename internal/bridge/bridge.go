@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -136,12 +137,14 @@ func (b *Bridge) StopPlayback(ctx context.Context) {
 	b.queue = nil
 	b.queueIndex = -1
 	b.finalizeSessionLocked(ctx)
+	b.saveStateLocked()
 }
 
 func (b *Bridge) Run(ctx context.Context) error {
 	if err := b.jf.Authenticate(ctx); err != nil {
 		return err
 	}
+	b.restorePersistedState(ctx)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -261,6 +264,138 @@ type playstatePayload struct {
 	SeekPositionTicks int64  `json:"SeekPositionTicks"`
 }
 
+type persistedState struct {
+	Queue      []QueueItem    `json:"queue"`
+	QueueIndex int            `json:"queue_index"`
+	Session    *ActiveSession `json:"session,omitempty"`
+	UpdatedAt  int64          `json:"updated_at"`
+}
+
+func (b *Bridge) stateFilePath() string {
+	if b.cfg == nil || b.cfg.ConfigDir == "" {
+		return ""
+	}
+	return filepath.Join(b.cfg.ConfigDir, "queue_state.json")
+}
+
+func (b *Bridge) saveStateLocked() {
+	path := b.stateFilePath()
+	if path == "" {
+		return
+	}
+	if len(b.queue) == 0 && b.session == nil {
+		_ = os.Remove(path)
+		return
+	}
+	st := persistedState{
+		Queue:      append([]QueueItem(nil), b.queue...),
+		QueueIndex: b.queueIndex,
+		UpdatedAt:  time.Now().Unix(),
+	}
+	if b.session != nil {
+		cp := *b.session
+		cp.StartedReported = false
+		st.Session = &cp
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		log.Printf("Failed writing queue_state.json: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func (b *Bridge) restorePersistedState(ctx context.Context) {
+	path := b.stateFilePath()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var st persistedState
+	if err := json.Unmarshal(raw, &st); err != nil || len(st.Queue) == 0 {
+		return
+	}
+
+	b.mu.Lock()
+	b.queue = st.Queue
+	b.queueIndex = st.QueueIndex
+	b.userStopped = false
+	b.mu.Unlock()
+
+	vStatus, err := b.ipc.Status(ctx)
+	if err != nil || !vStatus.OK {
+		log.Printf("Restored %d queue item(s) (Veyra offline/idle)", len(st.Queue))
+		return
+	}
+	if vStatus.State != "playing" && vStatus.State != "paused" {
+		log.Printf("Restored %d queue item(s) (Veyra state=%s)", len(st.Queue), vStatus.State)
+		return
+	}
+
+	curNorm := normPath(vStatus.Path)
+	matchedIdx := -1
+	if curNorm != "" {
+		for i, q := range st.Queue {
+			if q.TargetPath != "" && normPath(q.TargetPath) == curNorm {
+				matchedIdx = i
+				break
+			}
+		}
+	}
+	if matchedIdx < 0 && st.Session != nil && curNorm != "" && normPath(st.Session.TargetPath) == curNorm {
+		matchedIdx = st.QueueIndex
+	}
+	if matchedIdx < 0 || matchedIdx >= len(st.Queue) {
+		return
+	}
+
+	q := st.Queue[matchedIdx]
+	mediaSourceID := q.MediaSourceID
+	playMethod := "DirectPlay"
+	playSessionID := randomHex(16)
+	targetPath := q.TargetPath
+	if st.Session != nil && st.Session.ItemID == q.ItemID {
+		if st.Session.MediaSourceID != "" {
+			mediaSourceID = st.Session.MediaSourceID
+		}
+		if st.Session.PlayMethod != "" {
+			playMethod = st.Session.PlayMethod
+		}
+		if st.Session.PlaySessionID != "" {
+			playSessionID = st.Session.PlaySessionID
+		}
+		if targetPath == "" {
+			targetPath = st.Session.TargetPath
+		}
+	}
+
+	b.mu.Lock()
+	b.queueIndex = matchedIdx
+	b.session = &ActiveSession{
+		ItemID:          q.ItemID,
+		MediaSourceID:   mediaSourceID,
+		PlaySessionID:   playSessionID,
+		TargetPath:      targetPath,
+		PlayMethod:      playMethod,
+		PlaylistItemID:  q.PlaylistItemID,
+		LastPositionSec: vStatus.PositionSec,
+		LastPaused:      vStatus.Paused,
+		StartedReported: false,
+	}
+	b.mu.Unlock()
+	log.Printf("Re-attached live Veyra playback [%d/%d] item=%s pos=%.1fs",
+		matchedIdx+1, len(st.Queue), q.ItemID, vStatus.PositionSec)
+}
+
 func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
@@ -320,6 +455,7 @@ func (b *Bridge) syncVeyraPlaylist(ctx context.Context) {
 			b.queue[i].MediaSourceID = items[i].MediaSourceID
 		}
 	}
+	b.saveStateLocked()
 	b.mu.Unlock()
 
 	if len(paths) > 0 {
@@ -366,6 +502,7 @@ func (b *Bridge) openQueueIndexLocked(ctx context.Context, idx int, startSec flo
 		PlaylistItemID:  q.PlaylistItemID,
 		LastPositionSec: startSec,
 	}
+	b.saveStateLocked()
 	b.notifyLocked(fmt.Sprintf("Playing [%d/%d]: %s", idx+1, len(b.queue), q.ItemID))
 	return nil
 }
@@ -405,6 +542,7 @@ func (b *Bridge) handlePlay(ctx context.Context, data playPayload) {
 		updated = append(updated, newItems...)
 		updated = append(updated, b.queue[pos:]...)
 		b.queue = updated
+		b.saveStateLocked()
 		b.mu.Unlock()
 		log.Printf("Queued %d item(s) as PlayNext at index %d", len(newItems), pos)
 		b.syncVeyraPlaylist(ctx)
@@ -414,6 +552,7 @@ func (b *Bridge) handlePlay(ctx context.Context, data playPayload) {
 	if playCmd == "PlayLast" && b.session != nil && b.queueIndex >= 0 && b.queueIndex < len(b.queue) {
 		b.queue = append(b.queue, newItems...)
 		total := len(b.queue)
+		b.saveStateLocked()
 		b.mu.Unlock()
 		log.Printf("Appended %d item(s) as PlayLast (total=%d)", len(newItems), total)
 		b.syncVeyraPlaylist(ctx)
@@ -577,6 +716,10 @@ func (b *Bridge) stepProgress(ctx context.Context) {
 			if err := b.openQueueIndexLocked(ctx, b.queueIndex+1, 0); err != nil {
 				log.Printf("Auto-advance failed: %v", err)
 			}
+		} else {
+			b.queue = nil
+			b.queueIndex = -1
+			b.saveStateLocked()
 		}
 		return
 	}
