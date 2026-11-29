@@ -111,6 +111,11 @@ def _run_with_tray(bridge: JellyfinVeyraBridge, cfg_path: Path) -> bool:
     return restart_requested
 
 
+def _restart_command(argv: list[str] | None = None) -> list[str]:
+    args = sys.argv[1:] if argv is None else argv
+    return [sys.executable, "-m", "veyra_jellyfin_shim.main", *args]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Jellyfin native cast receiver for Veyra")
     parser.add_argument(
@@ -138,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     if use_tray:
         should_restart = _run_with_tray(bridge, cfg_path)
         if should_restart:
-            cmd = [sys.executable, *sys.argv]
+            cmd = _restart_command()
             flags = getattr(subprocess, "DETACHED_PROCESS", 0) if not sys.stderr else 0
             subprocess.Popen(cmd, cwd=str(cfg_path.parent), creationflags=flags)
         return 0

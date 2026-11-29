@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 from veyra_jellyfin_shim.bridge import JellyfinVeyraBridge
 from veyra_jellyfin_shim.config import AuthConfig, PathMapping, ShimConfig, map_media_path
 from veyra_jellyfin_shim.jellyfin_client import JellyfinClient
+from veyra_jellyfin_shim.main import _restart_command
 
 
 class ShimUnitTests(unittest.TestCase):
@@ -187,6 +188,11 @@ class BridgePlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.session.item_id, "ep2")
         bridge.jf.report_stopped.assert_awaited_once()
         bridge.jf.report_playing.assert_awaited_once()
+
+    def test_restart_command_uses_module_entrypoint(self) -> None:
+        cmd = _restart_command(["-c", "custom.json"])
+        self.assertEqual(cmd[1:4], ["-m", "veyra_jellyfin_shim.main", "-c"])
+        self.assertEqual(cmd[4], "custom.json")
 
 
 if __name__ == "__main__":
