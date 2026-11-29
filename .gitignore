@@ -1,18 +1,7 @@
-# Secrets & local runtime state
 config.json
 auth_state.json
-
-# Python / uv
+*.log
+*.exe
 .venv/
 __pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-dist/
-build/
-.uv-cache/
-
-# Logs & OS
-*.log
-.DS_Store
-Thumbs.db
+*.pyc

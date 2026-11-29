@@ -1,0 +1,155 @@
+package bridge
+
+import (
+	"context"
+	"testing"
+
+	"github.com/RogerYong/veyra-jellyfin-shim/internal/config"
+	"github.com/RogerYong/veyra-jellyfin-shim/internal/ipc"
+	"github.com/RogerYong/veyra-jellyfin-shim/internal/jellyfin"
+)
+
+type fakeJF struct {
+	real           *jellyfin.Client
+	playingCalls   int
+	stoppedCalls   int
+	lastPlayingID  string
+	lastStoppedPos float64
+}
+
+func (f *fakeJF) Authenticate(context.Context) error          { return nil }
+func (f *fakeJF) WebSocketURL() (string, error)               { return "ws://127.0.0.1:1/socket", nil }
+func (f *fakeJF) AuthHeader(bool) string                      { return "MediaBrowser" }
+func (f *fakeJF) RegisterCapabilities(context.Context) error  { return nil }
+func (f *fakeJF) UpdateConfig(cfg *config.ShimConfig)         { f.real.UpdateConfig(cfg) }
+func (f *fakeJF) GetPlaybackInfo(_ context.Context, itemID, _ string) (*jellyfin.PlaybackInfo, error) {
+	return &jellyfin.PlaybackInfo{
+		PlaySessionID: "ps-" + itemID,
+		MediaSources: []jellyfin.MediaSource{
+			{ID: "ms-" + itemID, Path: "/media/tv/Show/" + itemID + ".mp4"},
+		},
+	}, nil
+}
+func (f *fakeJF) ResolveMediaTarget(itemID string, info *jellyfin.PlaybackInfo, mediaSourceID string, subIdx *int) jellyfin.ResolvedMedia {
+	return f.real.ResolveMediaTarget(itemID, info, mediaSourceID, subIdx)
+}
+func (f *fakeJF) ReportPlaying(_ context.Context, itemID, _, _ string, _ float64, _ bool, _, _ string, _ []jellyfin.QueueEntry) error {
+	f.playingCalls++
+	f.lastPlayingID = itemID
+	return nil
+}
+func (f *fakeJF) ReportProgress(context.Context, string, string, string, float64, bool, string, string, []jellyfin.QueueEntry) error {
+	return nil
+}
+func (f *fakeJF) ReportStopped(_ context.Context, _, _, _ string, posSec float64, _ string) error {
+	f.stoppedCalls++
+	f.lastStoppedPos = posSec
+	return nil
+}
+
+type fakeVeyra struct {
+	openedPaths   []string
+	openedStarts  []float64
+	playlistPaths []string
+	cleared       int
+	nextStatus    *ipc.StatusResponse
+}
+
+func (v *fakeVeyra) OpenMedia(_ context.Context, path string, startPosSec float64, _ string, _ bool) error {
+	v.openedPaths = append(v.openedPaths, path)
+	v.openedStarts = append(v.openedStarts, startPosSec)
+	return nil
+}
+func (v *fakeVeyra) Pause(context.Context) error                   { return nil }
+func (v *fakeVeyra) Resume(context.Context) error                  { return nil }
+func (v *fakeVeyra) TogglePause(context.Context) error             { return nil }
+func (v *fakeVeyra) Stop(context.Context) error                    { return nil }
+func (v *fakeVeyra) Seek(context.Context, float64) error           { return nil }
+func (v *fakeVeyra) Status(context.Context) (*ipc.StatusResponse, error) { return v.nextStatus, nil }
+func (v *fakeVeyra) PlaylistClear(context.Context) error           { v.cleared++; return nil }
+func (v *fakeVeyra) PlaylistSet(_ context.Context, paths []string, _, _ bool) error {
+	v.playlistPaths = paths
+	return nil
+}
+func (v *fakeVeyra) UpdateConfig(string, string, []string) {}
+
+func newTestBridge() (*Bridge, *fakeJF, *fakeVeyra) {
+	cfg := &config.ShimConfig{
+		JellyfinURL:         "http://192.168.1.10:8096",
+		PreferSMBOverHTTP:   true,
+		ProgressIntervalSec: 1.0,
+		PathMappings:        []config.PathMapping{{From: "/media/", To: `Z:\`}},
+	}
+	jf := &fakeJF{real: jellyfin.NewClient(cfg)}
+	v := &fakeVeyra{}
+	return New(cfg, jf, v, nil), jf, v
+}
+
+func TestPlayNowStartIndexNextPrevAndQueueCommands(t *testing.T) {
+	ctx := context.Background()
+	b, _, v := newTestBridge()
+
+	b.handlePlay(ctx, playPayload{
+		PlayCommand:        "PlayNow",
+		ItemIDs:            []string{"ep1", "ep2", "ep3"},
+		StartIndex:         1,
+		StartPositionTicks: 10 * jellyfin.TicksPerSecond,
+	})
+	if b.queueIndex != 1 || b.session == nil || b.session.ItemID != "ep2" {
+		t.Fatalf("unexpected state after PlayNow: idx=%d sess=%+v", b.queueIndex, b.session)
+	}
+	if len(v.openedPaths) != 1 || v.openedPaths[0] != `Z:\tv\Show\ep2.mp4` || v.openedStarts[0] != 10 {
+		t.Fatalf("unexpected open: %+v %+v", v.openedPaths, v.openedStarts)
+	}
+	if len(v.playlistPaths) != 3 {
+		t.Fatalf("expected 3 synced playlist paths, got %+v", v.playlistPaths)
+	}
+
+	b.handlePlay(ctx, playPayload{PlayCommand: "PlayNext", ItemIDs: []string{"ep_next"}})
+	if len(b.queue) != 4 || b.queue[2].ItemID != "ep_next" {
+		t.Fatalf("PlayNext failed: %+v", b.queue)
+	}
+
+	b.handlePlay(ctx, playPayload{PlayCommand: "PlayLast", ItemIDs: []string{"ep_last"}})
+	if len(b.queue) != 5 || b.queue[4].ItemID != "ep_last" {
+		t.Fatalf("PlayLast failed: %+v", b.queue)
+	}
+
+	b.handlePlaystate(ctx, playstatePayload{Command: "NextTrack"})
+	if b.queueIndex != 2 || b.session.ItemID != "ep_next" {
+		t.Fatalf("NextTrack failed: idx=%d sess=%+v", b.queueIndex, b.session)
+	}
+
+	b.handlePlaystate(ctx, playstatePayload{Command: "PreviousTrack"})
+	if b.queueIndex != 1 || b.session.ItemID != "ep2" {
+		t.Fatalf("PreviousTrack failed: idx=%d sess=%+v", b.queueIndex, b.session)
+	}
+}
+
+func TestEOFAutoAdvance(t *testing.T) {
+	ctx := context.Background()
+	b, jf, v := newTestBridge()
+
+	b.handlePlay(ctx, playPayload{
+		PlayCommand: "PlayNow",
+		ItemIDs:     []string{"ep1", "ep2"},
+	})
+	b.session.StartedReported = true
+
+	v.nextStatus = &ipc.StatusResponse{
+		OK:          true,
+		State:       "stopped",
+		Ended:       true,
+		Path:        `Z:\tv\Show\ep1.mp4`,
+		PositionSec: 120,
+		DurationSec: 120,
+	}
+	b.stepProgress(ctx)
+
+	if jf.stoppedCalls != 1 || jf.lastStoppedPos != 120 {
+		t.Fatalf("expected 1 stopped report at 120s, got %d at %.1f", jf.stoppedCalls, jf.lastStoppedPos)
+	}
+	if b.queueIndex != 1 || b.session == nil || b.session.ItemID != "ep2" {
+		t.Fatalf("expected auto-advance to ep2, got idx=%d sess=%+v", b.queueIndex, b.session)
+	}
+}
