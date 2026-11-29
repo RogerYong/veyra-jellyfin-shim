@@ -288,8 +288,10 @@ class JellyfinClient:
         position_sec: float,
         paused: bool,
         play_method: str = "DirectPlay",
+        playlist_item_id: str | None = None,
+        now_playing_queue: list[dict[str, str]] | None = None,
     ) -> None:
-        payload = {
+        payload: dict[str, Any] = {
             "ItemId": item_id,
             "MediaSourceId": media_source_id,
             "PlaySessionId": play_session_id,
@@ -298,6 +300,10 @@ class JellyfinClient:
             "CanSeek": True,
             "PlayMethod": play_method,
         }
+        if playlist_item_id:
+            payload["PlaylistItemId"] = playlist_item_id
+        if now_playing_queue:
+            payload["NowPlayingQueue"] = now_playing_queue
         resp = await self._http.post("/Sessions/Playing", headers=self._headers(), json=payload)
         resp.raise_for_status()
 
@@ -309,8 +315,10 @@ class JellyfinClient:
         position_sec: float,
         paused: bool,
         play_method: str = "DirectPlay",
+        playlist_item_id: str | None = None,
+        now_playing_queue: list[dict[str, str]] | None = None,
     ) -> None:
-        payload = {
+        payload: dict[str, Any] = {
             "ItemId": item_id,
             "MediaSourceId": media_source_id,
             "PlaySessionId": play_session_id,
@@ -319,6 +327,10 @@ class JellyfinClient:
             "CanSeek": True,
             "PlayMethod": play_method,
         }
+        if playlist_item_id:
+            payload["PlaylistItemId"] = playlist_item_id
+        if now_playing_queue:
+            payload["NowPlayingQueue"] = now_playing_queue
         resp = await self._http.post("/Sessions/Playing/Progress", headers=self._headers(), json=payload)
         resp.raise_for_status()
 
@@ -328,12 +340,15 @@ class JellyfinClient:
         media_source_id: str,
         play_session_id: str,
         position_sec: float,
+        playlist_item_id: str | None = None,
     ) -> None:
-        payload = {
+        payload: dict[str, Any] = {
             "ItemId": item_id,
             "MediaSourceId": media_source_id,
             "PlaySessionId": play_session_id,
             "PositionTicks": max(0, int(position_sec * TICKS_PER_SECOND)),
         }
+        if playlist_item_id:
+            payload["PlaylistItemId"] = playlist_item_id
         resp = await self._http.post("/Sessions/Playing/Stopped", headers=self._headers(), json=payload)
         resp.raise_for_status()

@@ -84,7 +84,7 @@ class VeyraIpcClient:
             if await self.ping():
                 log.info("Veyra IPC pipe ready: %s", self.pipe_path)
                 return
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.10)
         raise VeyraIpcError(f"Timed out waiting for Veyra IPC pipe '{self.pipe_name}'")
 
     async def open_media(
@@ -126,3 +126,30 @@ class VeyraIpcClient:
 
     async def status(self) -> dict[str, Any]:
         return await self.send({"cmd": "status"})
+
+    async def playlist_clear(self) -> dict[str, Any]:
+        return await self.send({"cmd": "playlist_clear"})
+
+    async def playlist_set(
+        self,
+        paths: list[str],
+        auto_advance: bool = False,
+        clear: bool = True,
+    ) -> dict[str, Any]:
+        return await self.send(
+            {
+                "cmd": "playlist_set",
+                "paths": paths,
+                "autoAdvance": auto_advance,
+                "clear": clear,
+            }
+        )
+
+    async def playlist_append(self, paths: list[str]) -> dict[str, Any]:
+        return await self.send({"cmd": "playlist_append", "paths": paths})
+
+    async def playlist_next(self) -> dict[str, Any]:
+        return await self.send({"cmd": "playlist_next"})
+
+    async def playlist_prev(self) -> dict[str, Any]:
+        return await self.send({"cmd": "playlist_prev"})
