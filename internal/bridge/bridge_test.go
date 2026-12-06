@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/RogerYong/veyra-jellyfin-shim/internal/config"
@@ -206,3 +207,26 @@ func TestPersistAndRestoreStateOnRestart(t *testing.T) {
 		t.Fatalf("expected cleared state after Stop, got len=%d sess=%+v", len(b3.queue), b3.session)
 	}
 }
+
+func TestPlayPayloadFlexibleItemIDs(t *testing.T) {
+	// Emby sends numeric ItemIds
+	embyRaw := `{"PlayCommand":"PlayNow","ItemIds":[196,197],"StartPositionTicks":0,"MediaSourceId":"mediasource_196"}`
+	var p1 playPayload
+	if err := json.Unmarshal([]byte(embyRaw), &p1); err != nil {
+		t.Fatalf("emby unmarshal failed: %v", err)
+	}
+	if len(p1.ItemIDs) != 2 || p1.ItemIDs[0] != "196" || p1.ItemIDs[1] != "197" {
+		t.Fatalf("unexpected emby ItemIDs: %+v", p1.ItemIDs)
+	}
+
+	// Jellyfin sends string ItemIds
+	jfRaw := `{"PlayCommand":"PlayNow","ItemIds":["abc","def"],"StartPositionTicks":10000000}`
+	var p2 playPayload
+	if err := json.Unmarshal([]byte(jfRaw), &p2); err != nil {
+		t.Fatalf("jellyfin unmarshal failed: %v", err)
+	}
+	if len(p2.ItemIDs) != 2 || p2.ItemIDs[0] != "abc" || p2.ItemIDs[1] != "def" {
+		t.Fatalf("unexpected jellyfin ItemIDs: %+v", p2.ItemIDs)
+	}
+}
+

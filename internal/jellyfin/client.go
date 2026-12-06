@@ -59,21 +59,27 @@ type authState struct {
 }
 
 type Client struct {
-	mu     sync.RWMutex
-	cfg    *config.ShimConfig
-	Token  string
-	UserID string
-	http   *http.Client
+	mu         sync.RWMutex
+	cfg        *config.ShimConfig
+	serverType string // "jellyfin" | "emby" | ""
+	Token      string
+	UserID     string
+	http       *http.Client
 }
 
 func NewClient(cfg *config.ShimConfig) *Client {
+	st := strings.ToLower(strings.TrimSpace(cfg.ServerType))
+	if st != "emby" && st != "jellyfin" {
+		st = ""
+	}
 	return &Client{
-		cfg:    cfg,
-		UserID: cfg.Auth.UserID,
+		cfg:        cfg,
+		serverType: st,
+		UserID:     cfg.Auth.UserID,
 		http: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
-				Proxy: nil, // Bypass system proxy for local LAN Jellyfin
+				Proxy: nil, // Bypass system proxy for local LAN Jellyfin/Emby
 			},
 		},
 	}
@@ -83,6 +89,79 @@ func (c *Client) UpdateConfig(cfg *config.ShimConfig) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cfg = cfg
+	st := strings.ToLower(strings.TrimSpace(cfg.ServerType))
+	if st == "emby" || st == "jellyfin" {
+		c.serverType = st
+	} else {
+		c.serverType = ""
+	}
+}
+
+func (c *Client) isEmby() bool {
+	c.mu.RLock()
+	st := c.serverType
+	cfgSt := ""
+	if c.cfg != nil {
+		cfgSt = c.cfg.ServerType
+	}
+	c.mu.RUnlock()
+	if st != "" {
+		return st == "emby"
+	}
+	return strings.EqualFold(cfgSt, "emby")
+}
+
+func (c *Client) ServerType() string {
+	if c.isEmby() {
+		return "emby"
+	}
+	return "jellyfin"
+}
+
+func (c *Client) apiPath(path string) string {
+	if !c.isEmby() {
+		return path
+	}
+	if strings.HasPrefix(path, "/emby/") || path == "/emby" {
+		return path
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return "/emby" + path
+}
+
+func (c *Client) detectServerType(ctx context.Context) {
+	cfg := c.getCfg()
+	if cfg.ServerType == "emby" || cfg.ServerType == "jellyfin" {
+		c.mu.Lock()
+		c.serverType = cfg.ServerType
+		c.mu.Unlock()
+		return
+	}
+	var pub struct {
+		ProductName string `json:"ProductName"`
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.JellyfinURL+"/System/Info/Public", nil)
+	if err == nil {
+		req.Header.Set("Accept", "application/json")
+		if resp, err := c.http.Do(req); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if body, err := io.ReadAll(resp.Body); err == nil {
+					_ = json.Unmarshal(body, &pub)
+				}
+			}
+		}
+	}
+	detected := "jellyfin"
+	if strings.Contains(strings.ToLower(pub.ProductName), "emby") {
+		detected = "emby"
+	}
+	c.mu.Lock()
+	c.serverType = detected
+	c.mu.Unlock()
+	log.Printf("Detected media server type: %s (ProductName=%q)", detected, pub.ProductName)
 }
 
 func (c *Client) getCfg() *config.ShimConfig {
@@ -118,11 +197,14 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, with
 		}
 		reader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, cfg.JellyfinURL+path, reader)
+	fullPath := c.apiPath(path)
+	req, err := http.NewRequestWithContext(ctx, method, cfg.JellyfinURL+fullPath, reader)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", c.AuthHeader(withToken))
+	authHdr := c.AuthHeader(withToken)
+	req.Header.Set("Authorization", authHdr)
+	req.Header.Set("X-Emby-Authorization", authHdr)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -133,6 +215,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, with
 		c.mu.RUnlock()
 		if tok != "" {
 			req.Header.Set("X-MediaBrowser-Token", tok)
+			req.Header.Set("X-Emby-Token", tok)
 		}
 	}
 
@@ -155,7 +238,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, with
 }
 
 func (c *Client) stateFilePath() string {
-	return filepath.Join(c.getCfg().ConfigDir, "auth_state.json")
+	cfg := c.getCfg()
+	if cfg.StateKey != "" {
+		return filepath.Join(cfg.ConfigDir, "auth_state_"+cfg.StateKey+".json")
+	}
+	return filepath.Join(cfg.ConfigDir, "auth_state.json")
 }
 
 func (c *Client) loadCachedAuth() bool {
@@ -197,6 +284,7 @@ func (c *Client) saveCachedAuth() {
 }
 
 func (c *Client) Authenticate(ctx context.Context) error {
+	c.detectServerType(ctx)
 	cfg := c.getCfg()
 	switch cfg.Auth.Mode {
 	case "api_key":
@@ -348,7 +436,11 @@ func (c *Client) WebSocketURL() (string, error) {
 	} else {
 		u.Scheme = "ws"
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/socket"
+	wsPath := "/socket"
+	if c.isEmby() {
+		wsPath = "/embywebsocket"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + wsPath
 	q := url.Values{}
 	c.mu.RLock()
 	tok := c.Token
@@ -378,7 +470,7 @@ func (c *Client) RegisterCapabilities(ctx context.Context) error {
 	if err := c.doJSON(ctx, http.MethodPost, "/Sessions/Capabilities/Full", payload, true, nil); err != nil {
 		return err
 	}
-	log.Printf("Registered Jellyfin cast device '%s' (id=%s)", cfg.DeviceName, cfg.DeviceID)
+	log.Printf("Registered %s cast device '%s' (id=%s)", c.ServerType(), cfg.DeviceName, cfg.DeviceID)
 	return nil
 }
 
@@ -472,7 +564,8 @@ func (c *Client) ResolveMediaTarget(itemID string, info *PlaybackInfo, mediaSour
 	q.Set("static", "true")
 	q.Set("MediaSourceId", resolvedSourceID)
 	q.Set("api_key", tok)
-	streamURL := fmt.Sprintf("%s/Videos/%s/stream?%s", cfg.JellyfinURL, url.PathEscape(itemID), q.Encode())
+	streamPath := c.apiPath(fmt.Sprintf("/Videos/%s/stream", url.PathEscape(itemID)))
+	streamURL := fmt.Sprintf("%s%s?%s", cfg.JellyfinURL, streamPath, q.Encode())
 	return ResolvedMedia{
 		ItemID:        itemID,
 		MediaSourceID: resolvedSourceID,

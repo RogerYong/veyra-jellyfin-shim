@@ -22,21 +22,38 @@ type AuthConfig struct {
 	Password string `json:"password"`
 }
 
+type ServerConfig struct {
+	Name         string        `json:"name"`
+	ServerType   string        `json:"server_type"` // "auto" | "jellyfin" | "emby"
+	URL          string        `json:"url"`
+	ServerURL    string        `json:"server_url"`
+	JellyfinURL  string        `json:"jellyfin_url"`
+	Auth         AuthConfig    `json:"auth"`
+	DeviceName   string        `json:"device_name"`
+	DeviceID     string        `json:"device_id"`
+	PathMappings []PathMapping `json:"path_mappings"`
+}
+
 type ShimConfig struct {
-	JellyfinURL         string        `json:"jellyfin_url"`
-	Auth                AuthConfig    `json:"auth"`
-	DeviceName          string        `json:"device_name"`
-	DeviceID            string        `json:"device_id"`
-	ClientName          string        `json:"client_name"`
-	ClientVersion       string        `json:"client_version"`
-	VeyraExe            string        `json:"veyra_exe"`
-	VeyraArgs           []string      `json:"veyra_args"`
-	IPCPipeName         string        `json:"ipc_pipe_name"`
-	PreferSMBOverHTTP   bool          `json:"prefer_smb_over_http"`
-	ProgressIntervalSec float64       `json:"progress_interval_sec"`
-	Tray                bool          `json:"tray"`
-	PathMappings        []PathMapping `json:"path_mappings"`
-	ConfigDir           string        `json:"-"`
+	ServerType          string         `json:"server_type"` // "auto" | "jellyfin" | "emby"
+	ServerURL           string         `json:"server_url"`  // optional alias for jellyfin_url
+	JellyfinURL         string         `json:"jellyfin_url"`
+	Auth                AuthConfig     `json:"auth"`
+	DeviceName          string         `json:"device_name"`
+	DeviceID            string         `json:"device_id"`
+	ClientName          string         `json:"client_name"`
+	ClientVersion       string         `json:"client_version"`
+	VeyraExe            string         `json:"veyra_exe"`
+	VeyraArgs           []string       `json:"veyra_args"`
+	IPCPipeName         string         `json:"ipc_pipe_name"`
+	PreferSMBOverHTTP   bool           `json:"prefer_smb_over_http"`
+	ProgressIntervalSec float64        `json:"progress_interval_sec"`
+	Tray                bool           `json:"tray"`
+	PathMappings        []PathMapping  `json:"path_mappings"`
+	Servers             []ServerConfig `json:"servers,omitempty"`
+	ConfigDir           string         `json:"-"`
+	Name                string         `json:"-"`
+	StateKey            string         `json:"-"`
 }
 
 func defaultHostname() string {
@@ -59,6 +76,7 @@ func LoadConfig(path string) (*ShimConfig, error) {
 
 	host := defaultHostname()
 	cfg := &ShimConfig{
+		ServerType: "auto",
 		Auth: AuthConfig{
 			Mode: "api_key",
 		},
@@ -77,9 +95,23 @@ func LoadConfig(path string) (*ShimConfig, error) {
 		return nil, err
 	}
 
+	cfg.ServerType = strings.ToLower(strings.TrimSpace(cfg.ServerType))
+	if cfg.ServerType == "" {
+		cfg.ServerType = "auto"
+	}
+	switch cfg.ServerType {
+	case "auto", "jellyfin", "emby":
+	default:
+		return nil, fmt.Errorf("config.json invalid 'server_type': %q (must be 'auto', 'jellyfin', or 'emby')", cfg.ServerType)
+	}
+
+	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	cfg.JellyfinURL = strings.TrimRight(strings.TrimSpace(cfg.JellyfinURL), "/")
-	if cfg.JellyfinURL == "" {
-		return nil, fmt.Errorf("config.json missing 'jellyfin_url'")
+	if cfg.JellyfinURL == "" && cfg.ServerURL != "" {
+		cfg.JellyfinURL = cfg.ServerURL
+	}
+	if len(cfg.Servers) == 0 && cfg.JellyfinURL == "" {
+		return nil, fmt.Errorf("config.json missing 'jellyfin_url' (or 'server_url' / 'servers')")
 	}
 	cfg.Auth.Mode = strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
 	if cfg.Auth.Mode == "" {
@@ -102,16 +134,130 @@ func LoadConfig(path string) (*ShimConfig, error) {
 		cfg.ProgressIntervalSec = 0.5
 	}
 
-	cleaned := make([]PathMapping, 0, len(cfg.PathMappings))
-	for _, m := range cfg.PathMappings {
+	cfg.PathMappings = cleanPathMappings(cfg.PathMappings)
+
+	for i := range cfg.Servers {
+		s := &cfg.Servers[i]
+		s.Name = strings.TrimSpace(s.Name)
+		s.ServerType = strings.ToLower(strings.TrimSpace(s.ServerType))
+		if s.ServerType == "" {
+			s.ServerType = "auto"
+		}
+		switch s.ServerType {
+		case "auto", "jellyfin", "emby":
+		default:
+			return nil, fmt.Errorf("config.json servers[%d] invalid 'server_type': %q (must be 'auto', 'jellyfin', or 'emby')", i, s.ServerType)
+		}
+		s.URL = strings.TrimRight(strings.TrimSpace(s.URL), "/")
+		s.ServerURL = strings.TrimRight(strings.TrimSpace(s.ServerURL), "/")
+		s.JellyfinURL = strings.TrimRight(strings.TrimSpace(s.JellyfinURL), "/")
+		if s.URL == "" {
+			if s.JellyfinURL != "" {
+				s.URL = s.JellyfinURL
+			} else {
+				s.URL = s.ServerURL
+			}
+		}
+		if s.URL == "" {
+			return nil, fmt.Errorf("config.json servers[%d] missing 'url'", i)
+		}
+		s.Auth.Mode = strings.ToLower(strings.TrimSpace(s.Auth.Mode))
+		if s.Auth.Mode == "" {
+			s.Auth.Mode = "api_key"
+		}
+		s.Auth.APIKey = strings.TrimSpace(s.Auth.APIKey)
+		s.Auth.UserID = strings.TrimSpace(s.Auth.UserID)
+		s.Auth.Username = strings.TrimSpace(s.Auth.Username)
+		s.DeviceName = strings.TrimSpace(s.DeviceName)
+		s.DeviceID = strings.TrimSpace(s.DeviceID)
+		s.PathMappings = cleanPathMappings(s.PathMappings)
+	}
+	return cfg, nil
+}
+
+func cleanPathMappings(in []PathMapping) []PathMapping {
+	cleaned := make([]PathMapping, 0, len(in))
+	for _, m := range in {
 		from := strings.TrimSpace(m.From)
 		to := strings.TrimSpace(m.To)
 		if from != "" && to != "" {
 			cleaned = append(cleaned, PathMapping{From: from, To: to})
 		}
 	}
-	cfg.PathMappings = cleaned
-	return cfg, nil
+	return cleaned
+}
+
+func sanitizeStateKey(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+// ExpandServers returns one ShimConfig per configured server.
+// For legacy single-server configs (len(Servers) == 0), it returns [c] unchanged.
+func (c *ShimConfig) ExpandServers() []*ShimConfig {
+	if len(c.Servers) == 0 {
+		if c.Name == "" {
+			if c.ServerType == "emby" {
+				c.Name = "Emby"
+			} else {
+				c.Name = "Jellyfin"
+			}
+		}
+		return []*ShimConfig{c}
+	}
+	out := make([]*ShimConfig, 0, len(c.Servers))
+	multi := len(c.Servers) > 1
+	for i, s := range c.Servers {
+		clone := *c
+		clone.Servers = nil
+		clone.ServerType = s.ServerType
+		clone.ServerURL = s.URL
+		clone.JellyfinURL = s.URL
+		clone.Auth = s.Auth
+		if s.DeviceName != "" {
+			clone.DeviceName = s.DeviceName
+		}
+		if s.DeviceID != "" {
+			clone.DeviceID = s.DeviceID
+		} else if multi {
+			suffix := s.ServerType
+			if suffix == "" || suffix == "auto" {
+				suffix = fmt.Sprintf("s%d", i+1)
+			}
+			clone.DeviceID = fmt.Sprintf("%s-%s", c.DeviceID, suffix)
+		}
+		if len(s.PathMappings) > 0 {
+			clone.PathMappings = s.PathMappings
+		}
+		label := s.Name
+		if label == "" {
+			switch s.ServerType {
+			case "emby":
+				label = "Emby"
+			case "jellyfin":
+				label = "Jellyfin"
+			default:
+				label = fmt.Sprintf("Server%d", i+1)
+			}
+		}
+		clone.Name = label
+		if multi {
+			key := sanitizeStateKey(clone.DeviceID)
+			if key == "" {
+				key = fmt.Sprintf("server_%d", i+1)
+			}
+			clone.StateKey = key
+		}
+		out = append(out, &clone)
+	}
+	return out
 }
 
 func normalizeRemotePrefix(prefix string) string {

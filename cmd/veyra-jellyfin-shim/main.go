@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -76,31 +78,79 @@ func main() {
 	if err != nil {
 		log.Fatalf("Invalid config path: %v", err)
 	}
+	lock, acquired, err := acquireSingleInstance(cfgPath)
+	if err != nil {
+		log.Printf("Single-instance mutex error (continuing): %v", err)
+	} else if !acquired {
+		log.Printf("Another instance is already running for %s; exiting", cfgPath)
+		return
+	}
+	defer lock.Release()
+
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		log.Fatalf("Failed to load config (%s): %v", cfgPath, err)
 	}
+	serverCfgs := cfg.ExpandServers()
 
-	jf := jellyfin.NewClient(cfg)
 	veyra := ipc.NewVeyraClient(cfg.IPCPipeName, cfg.VeyraExe, cfg.VeyraArgs)
-	br := bridge.New(cfg, jf, veyra, nil)
+	bridges := make([]*bridge.Bridge, len(serverCfgs))
+	for i, sc := range serverCfgs {
+		jf := jellyfin.NewClient(sc)
+		bridges[i] = bridge.New(sc, jf, veyra, nil)
+	}
+
+	wireTakeover := func(ctx context.Context) {
+		if len(bridges) <= 1 {
+			return
+		}
+		for i := range bridges {
+			idx := i
+			bridges[idx].SetOnBeforePlay(func() {
+				for j := range bridges {
+					if j != idx {
+						bridges[j].YieldSession(ctx)
+					}
+				}
+			})
+		}
+	}
 
 	if !cfg.Tray || noTray {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		if err := br.Run(ctx); err != nil && ctx.Err() == nil {
-			log.Fatalf("Bridge error: %v", err)
+		wireTakeover(ctx)
+		var wg sync.WaitGroup
+		for i, br := range bridges {
+			wg.Add(1)
+			go func(label string, b *bridge.Bridge) {
+				defer wg.Done()
+				if err := b.Run(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("[%s] Bridge error: %v", label, err)
+				}
+			}(serverCfgs[i].Name, br)
 		}
+		wg.Wait()
 		return
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	wireTakeover(ctx)
 	done := make(chan struct{})
+
+	trayTitle := "Veyra Cast Shim"
+	if len(serverCfgs) == 1 {
+		if serverCfgs[0].ServerType == "emby" {
+			trayTitle = "Veyra Emby Shim"
+		} else {
+			trayTitle = "Veyra Jellyfin Shim"
+		}
+	}
 
 	systray.Run(func() {
 		systray.SetIcon(makeTrayIconICO())
-		systray.SetTitle("Veyra Jellyfin Shim")
-		systray.SetTooltip("Veyra Jellyfin Shim — Starting...")
+		systray.SetTitle(trayTitle)
+		systray.SetTooltip(trayTitle + " — Starting...")
 
 		mStatus := systray.AddMenuItem("Starting...", "Connection status")
 		mStatus.Disable()
@@ -112,17 +162,59 @@ func main() {
 		mRestart := systray.AddMenuItem("Restart", "Restart shim process")
 		mQuit := systray.AddMenuItem("Quit", "Exit shim")
 
-		br.SetOnStateChange(func(text string) {
+		var statusMu sync.Mutex
+		statuses := make([]string, len(serverCfgs))
+		for i := range statuses {
+			statuses[i] = "Starting..."
+		}
+		refreshStatus := func() {
+			statusMu.Lock()
+			var text string
+			if len(serverCfgs) == 1 {
+				text = statuses[0]
+			} else {
+				parts := make([]string, len(serverCfgs))
+				for i, sc := range serverCfgs {
+					s := statuses[i]
+					if strings.HasPrefix(s, "Connected:") {
+						s = "Connected"
+					}
+					parts[i] = sc.Name + ": " + s
+				}
+				text = strings.Join(parts, " | ")
+			}
+			statusMu.Unlock()
 			mStatus.SetTitle(text)
-			systray.SetTooltip("Veyra Jellyfin Shim — " + text)
-		})
+			systray.SetTooltip(trayTitle + " — " + text)
+		}
+
+		for i, br := range bridges {
+			idx := i
+			br.SetOnStateChange(func(text string) {
+				statusMu.Lock()
+				statuses[idx] = text
+				statusMu.Unlock()
+				refreshStatus()
+			})
+		}
 
 		go func() {
 			defer close(done)
-			if err := br.Run(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("Bridge error: %v", err)
-				mStatus.SetTitle("Error: " + err.Error())
+			var wg sync.WaitGroup
+			for i, br := range bridges {
+				wg.Add(1)
+				go func(idx int, label string, b *bridge.Bridge) {
+					defer wg.Done()
+					if err := b.Run(ctx); err != nil && ctx.Err() == nil {
+						log.Printf("[%s] Bridge error: %v", label, err)
+						statusMu.Lock()
+						statuses[idx] = "Error: " + err.Error()
+						statusMu.Unlock()
+						refreshStatus()
+					}
+				}(i, serverCfgs[i].Name, br)
 			}
+			wg.Wait()
 		}()
 
 		go func() {
@@ -131,14 +223,27 @@ func main() {
 				case <-ctx.Done():
 					return
 				case <-mPlayPause.ClickedCh:
-					go br.TogglePause(ctx)
+					go func() { _ = veyra.TogglePause(ctx) }()
 				case <-mStop.ClickedCh:
-					go br.StopPlayback(ctx)
+					go func() {
+						for _, b := range bridges {
+							b.StopPlayback(ctx)
+						}
+					}()
 				case <-mReload.ClickedCh:
-					if err := br.ReloadConfig(cfgPath); err != nil {
+					newRoot, err := config.LoadConfig(cfgPath)
+					if err != nil {
 						log.Printf("Reload config failed: %v", err)
 						mStatus.SetTitle("Reload failed: " + err.Error())
+						continue
 					}
+					newExpanded := newRoot.ExpandServers()
+					for i, b := range bridges {
+						if i < len(newExpanded) {
+							b.UpdateConfig(newExpanded[i])
+						}
+					}
+					log.Printf("Reloaded config from %s (%d server(s))", cfgPath, len(newExpanded))
 				case <-mRestart.ClickedCh:
 					log.Printf("Tray requested Restart")
 					cancel()
@@ -146,6 +251,7 @@ func main() {
 					case <-done:
 					case <-time.After(3 * time.Second):
 					}
+					lock.Release()
 					if err := spawnDetachedSelf(filepath.Dir(cfgPath)); err != nil {
 						log.Printf("Restart spawn failed: %v", err)
 					}

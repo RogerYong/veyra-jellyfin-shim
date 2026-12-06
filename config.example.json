@@ -1,4 +1,5 @@
 {
+  "server_type": "auto",
   "jellyfin_url": "http://192.168.1.10:8096",
   "auth": {
     "mode": "api_key",

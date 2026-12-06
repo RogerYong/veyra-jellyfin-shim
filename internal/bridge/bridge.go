@@ -76,6 +76,7 @@ type Bridge struct {
 	queueIndex    int
 	userStopped   bool
 	onStateChange func(string)
+	onBeforePlay  func()
 }
 
 func New(cfg *config.ShimConfig, jf JellyfinAPI, veyra VeyraController, onStateChange func(string)) *Bridge {
@@ -92,6 +93,33 @@ func (b *Bridge) SetOnStateChange(fn func(string)) {
 	b.mu.Lock()
 	b.onStateChange = fn
 	b.mu.Unlock()
+}
+
+func (b *Bridge) SetOnBeforePlay(fn func()) {
+	b.mu.Lock()
+	b.onBeforePlay = fn
+	b.mu.Unlock()
+}
+
+func (b *Bridge) UpdateConfig(newCfg *config.ShimConfig) {
+	b.mu.Lock()
+	b.cfg = newCfg
+	b.mu.Unlock()
+	b.jf.UpdateConfig(newCfg)
+	b.ipc.UpdateConfig(newCfg.IPCPipeName, newCfg.VeyraExe, newCfg.VeyraArgs)
+	b.notify("Reloaded: " + newCfg.DeviceName)
+}
+
+// YieldSession relinquishes active playback ownership to another server bridge
+// without stopping Veyra (since the other bridge is about to open new media).
+func (b *Bridge) YieldSession(ctx context.Context) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.session == nil {
+		return
+	}
+	b.finalizeSessionLocked(ctx)
+	b.saveStateLocked()
 }
 
 func (b *Bridge) notify(text string) {
@@ -141,8 +169,26 @@ func (b *Bridge) StopPlayback(ctx context.Context) {
 }
 
 func (b *Bridge) Run(ctx context.Context) error {
-	if err := b.jf.Authenticate(ctx); err != nil {
-		return err
+	authBackoff := 2 * time.Second
+	for {
+		err := b.jf.Authenticate(ctx)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("[%s] Authenticate failed (%v); retrying in %s", b.cfg.Name, err, authBackoff)
+		b.notify("Auth retry...")
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(authBackoff):
+		}
+		authBackoff *= 2
+		if authBackoff > 30*time.Second {
+			authBackoff = 30 * time.Second
+		}
 	}
 	b.restorePersistedState(ctx)
 
@@ -237,12 +283,16 @@ func (b *Bridge) wsLoop(ctx context.Context, conn *websocket.Conn) error {
 		case "KeepAlive":
 		case "Play", "PlayNow":
 			var data playPayload
-			if err := json.Unmarshal(msg.Data, &data); err == nil {
+			if err := json.Unmarshal(msg.Data, &data); err != nil {
+				log.Printf("Failed to parse %s payload: %v (raw=%s)", msg.MessageType, err, string(msg.Data))
+			} else {
 				b.handlePlay(ctx, data)
 			}
 		case "Playstate":
 			var data playstatePayload
-			if err := json.Unmarshal(msg.Data, &data); err == nil {
+			if err := json.Unmarshal(msg.Data, &data); err != nil {
+				log.Printf("Failed to parse Playstate payload: %v (raw=%s)", err, string(msg.Data))
+			} else {
 				b.handlePlaystate(ctx, data)
 			}
 		}
@@ -250,13 +300,41 @@ func (b *Bridge) wsLoop(ctx context.Context, conn *websocket.Conn) error {
 	return ctx.Err()
 }
 
+// FlexibleIDList accepts both Jellyfin string arrays (["abc"]) and Emby numeric arrays ([196]).
+type FlexibleIDList []string
+
+func (f *FlexibleIDList) UnmarshalJSON(b []byte) error {
+	var raw []json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	out := make([]string, 0, len(raw))
+	for _, elem := range raw {
+		var s string
+		if err := json.Unmarshal(elem, &s); err == nil {
+			out = append(out, s)
+			continue
+		}
+		var n json.Number
+		dec := json.NewDecoder(strings.NewReader(string(elem)))
+		dec.UseNumber()
+		if err := dec.Decode(&n); err == nil && n.String() != "" {
+			out = append(out, n.String())
+			continue
+		}
+		return fmt.Errorf("unsupported ItemId element: %s", string(elem))
+	}
+	*f = out
+	return nil
+}
+
 type playPayload struct {
-	PlayCommand         string   `json:"PlayCommand"`
-	ItemIDs             []string `json:"ItemIds"`
-	MediaSourceID       string   `json:"MediaSourceId"`
-	StartIndex          int      `json:"StartIndex"`
-	StartPositionTicks  int64    `json:"StartPositionTicks"`
-	SubtitleStreamIndex *int     `json:"SubtitleStreamIndex"`
+	PlayCommand         string         `json:"PlayCommand"`
+	ItemIDs             FlexibleIDList `json:"ItemIds"`
+	MediaSourceID       string         `json:"MediaSourceId"`
+	StartIndex          int            `json:"StartIndex"`
+	StartPositionTicks  int64          `json:"StartPositionTicks"`
+	SubtitleStreamIndex *int           `json:"SubtitleStreamIndex"`
 }
 
 type playstatePayload struct {
@@ -274,6 +352,9 @@ type persistedState struct {
 func (b *Bridge) stateFilePath() string {
 	if b.cfg == nil || b.cfg.ConfigDir == "" {
 		return ""
+	}
+	if b.cfg.StateKey != "" {
+		return filepath.Join(b.cfg.ConfigDir, "queue_state_"+b.cfg.StateKey+".json")
 	}
 	return filepath.Join(b.cfg.ConfigDir, "queue_state.json")
 }
@@ -532,6 +613,15 @@ func (b *Bridge) handlePlay(ctx context.Context, data playPayload) {
 			qi.SubtitleIndex = data.SubtitleStreamIndex
 		}
 		newItems = append(newItems, qi)
+	}
+
+	if playCmd != "PlayNext" && playCmd != "PlayLast" {
+		b.mu.Lock()
+		cb := b.onBeforePlay
+		b.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
 	}
 
 	b.mu.Lock()
